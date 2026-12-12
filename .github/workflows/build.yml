@@ -141,6 +141,18 @@ jobs:
           echo "modules:"; ls "$D" | tr '\n' ' '; echo
           echo "firmware:"; ls stage/lib/firmware/video | tr '\n' ' '; echo
 
+      - name: 编译 RTL8852BE WiFi 驱动 (rtl8852be)
+        run: |
+          git clone --depth 1 https://github.com/HRex39/rtl8852be.git rtl8852be
+          cd rtl8852be
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               KSRC=$PWD/../kernel -j$(nproc) modules
+          ls -lh 8852be.ko
+          modinfo 8852be.ko | grep -E 'filename|name|vermagic|depends' || true
+          cd ..
+          mkdir -p stage/lib/modules/5.15.196/extra
+          cp -v rtl8852be/8852be.ko stage/lib/modules/5.15.196/extra/
+
       - name: 拉取并修补 E2 视频驱动 (gtx-player-video)
         run: |
           git clone --depth 1 -b 5.15.196 \
@@ -209,5 +221,6 @@ jobs:
             kernel/vmlinux
             modules-5.15.196.tar.gz
             player/gtx_player_video.ko
+            rtl8852be/8852be.ko
           if-no-files-found: ignore
           retention-days: 30
