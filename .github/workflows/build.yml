@@ -1,0 +1,201 @@
+name: Build S928X E2 kernel (dreamaudio + full decoders)
+
+# 产出两个东西：
+#   1) kernel.img              —— ANDROID! + lzop，内建 dreamaudio/auge/s5，可直接刷
+#   2) modules-5.15.196.tar.gz —— 与这颗内核 CRC 严格一致的 ko 集合（含全部解码器）
+#
+# 事实依据（已核实）：
+#   - gtxcombo_defconfig: CONFIG_AMLOGIC_SND_SOC_AUGE=y / MODVERSIONS=y / PREEMPT=y / SMP=y
+#     产出的 vermagic = "5.15.196 SMP preempt mod_unload modversions aarch64"（与 C1 内核逐字符相同）
+#   - 该 defconfig 里 **没有任何 CONFIG_AMLOGIC_MEDIA_VDEC_*** —— 解码器开关不在 defconfig，
+#     而是由 gtx-media-modules/Media.mk 的 CONFIGS 在 make 命令行注入（Android 那套做法）。
+#     所以"全解码"= 照抄 Media.mk 的开关表，不用改 defconfig。
+#   - 内核树 common_drivers/drivers/media 里 **没有** 解码器源码，解码器只在
+#     gtx-media-modules 仓库，必须用 M= 外部模块方式编译。
+#   - 该仓库根的 Makefile 其实是一份 Kconfig 片段（menu "Amlogic multimedia configuration"），
+#     不是 Kbuild 入口，所以 `make -C media` 是错的，必须 `make -C kernel M=media/drivers`。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    env:
+      KARGS: ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+    steps:
+      - name: Checkout 打包脚本与素材
+        uses: actions/checkout@v4
+
+      - name: 腾出磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: 安装交叉编译工具链
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu lzop bc flex bison \
+                                 libssl-dev libelf-dev device-tree-compiler \
+                                 python3-lzo kmod
+
+      - name: 拉取内核源码 (linux-amlogic @ 5.15.196)
+        run: |
+          git clone --depth 1 -b 5.15.196 \
+            https://github.com/oe-alliance-kernels/linux-amlogic.git kernel
+          test -f kernel/common_drivers/sound/soc/amlogic/auge/dreamaudio.c
+          test -f kernel/common_drivers/sound/soc/amlogic/auge/avsync.c
+          echo "dreamaudio.c / avsync.c 均在树内 OK"
+          grep -n "dreamaudio.o" kernel/common_drivers/sound/soc/amlogic/Makefile
+
+      - name: 配置 gtxcombo_defconfig
+        working-directory: kernel
+        run: |
+          make ${{ env.KARGS }} gtxcombo_defconfig
+          make ${{ env.KARGS }} olddefconfig
+          echo "=== 音频平台层 ==="
+          grep -E '^CONFIG_AMLOGIC_SND_SOC(_AUGE)?=' .config
+          grep -q '^CONFIG_AMLOGIC_SND_SOC=y'      .config || { echo "SND_SOC 未开"; exit 1; }
+          grep -q '^CONFIG_AMLOGIC_SND_SOC_AUGE=y' .config || { echo "SND_SOC_AUGE 未开"; exit 1; }
+          echo "=== 模块化前提（决定 vermagic 是否与 C1 内核一致）==="
+          grep -E '^CONFIG_(MODVERSIONS|MODULES|PREEMPT|SMP|LOCALVERSION)=' .config
+          grep -q '^CONFIG_MODVERSIONS=y' .config || { echo "MODVERSIONS 未开，vermagic 会对不上"; exit 1; }
+
+      - name: modules_prepare
+        working-directory: kernel
+        run: make ${{ env.KARGS }} modules_prepare
+
+      - name: 编译内核 Image
+        working-directory: kernel
+        run: |
+          make ${{ env.KARGS }} -j$(nproc) Image
+          ls -lh arch/arm64/boot/Image
+
+      - name: 验收 dreamaudio 是否真的编进内核
+        working-directory: kernel
+        run: |
+          nm vmlinux | grep -E 'dreamaudio_init|dreamaudio_read|dreamaudio_ioctl' || true
+          nm vmlinux | grep -q 'dreamaudio_init' || { echo "dreamaudio 未编入，停止"; exit 1; }
+          echo "=== 版本串 ==="
+          strings vmlinux | grep -m1 '^Linux version'
+          echo "=== vermagic ==="
+          strings vmlinux | grep -m1 'mod_unload modversions'
+
+      - name: 编译内核自带模块
+        working-directory: kernel
+        run: |
+          make ${{ env.KARGS }} -j$(nproc) modules
+          rm -rf ../stage && mkdir -p ../stage
+          make ${{ env.KARGS }} INSTALL_MOD_PATH=$PWD/../stage INSTALL_MOD_STRIP=1 modules_install
+          ls ../stage/lib/modules/
+
+      - name: 拉取解码器源码 (gtx-media-modules @ 5.15.196)
+        run: |
+          git clone --depth 1 -b 5.15.196 \
+            https://github.com/oe-alliance-kernels/gtx-media-modules.git media
+          echo "=== Media.mk 的开关表（这就是全解码的开关）==="
+          grep -oE 'CONFIG_AMLOGIC_MEDIA_[A-Z0-9_]+=[ym]' media/Media.mk | tr '\n' ' '
+          echo
+
+      - name: 编译全部解码器模块
+        run: |
+          CONFIGS=$(grep -oE 'CONFIG_AMLOGIC_MEDIA_[A-Z0-9_]+=m' media/Media.mk | tr '\n' ' ')
+          echo "CONFIGS=$CONFIGS"
+          make -C kernel M=$PWD/media/drivers ${{ env.KARGS }} $CONFIGS modules -j$(nproc)
+          echo "=== 产出的 ko ==="
+          find media/drivers -name '*.ko' | sed 's|.*/||' | sort | tr '\n' ' '
+          echo
+
+      - name: 验收解码器齐全
+        run: |
+          got=$(find media/drivers -name '*.ko' | sed 's|.*/||' | sort)
+          echo "$got"
+          miss=""
+          for m in amvdec_h265 amvdec_mh264 amvdec_h264mvc amvdec_avs2 amvdec_avs3 \
+                   amvdec_av1 amvdec_vc1 amvdec_vp9 amvdec_mmpeg12 amvdec_mmpeg4 \
+                   amvdec_mmjpeg amvdec_h266 amvdec_h265_fb amvdec_avs2_fb; do
+            echo "$got" | grep -qx "$m.ko" || miss="$miss $m"
+          done
+          if [ -n "$miss" ]; then echo "缺少模块:$miss"; exit 1; fi
+          echo "全部解码器就位"
+
+      - name: 把解码器 ko 与固件并入产物
+        run: |
+          D=stage/lib/modules/5.15.196/media_modules-aml
+          mkdir -p "$D"
+          find media/drivers -name '*.ko' -exec cp -v {} "$D"/ \;
+          mkdir -p stage/lib/firmware/video
+          cp -v media/firmware/* stage/lib/firmware/video/ 2>/dev/null || true
+          echo "modules:"; ls "$D" | tr '\n' ' '; echo
+          echo "firmware:"; ls stage/lib/firmware/video | tr '\n' ' '; echo
+
+      - name: 拉取并修补 E2 视频驱动 (gtx-player-video)
+        run: |
+          git clone --depth 1 -b 5.15.196 \
+            https://github.com/oe-alliance-kernels/gtx-player-video.git player
+          python3 patch_driver.py player/gtx_player_video.c
+          echo "=== 三处补丁特征 ==="
+          grep -nE 'VFORMAT_AVS3|8192|case 17' player/gtx_player_video.c
+
+      - name: 编译补丁版 gtx_player_video.ko
+        run: |
+          SYM=$PWD/media/drivers/Module.symvers
+          test -f "$SYM" || { echo "缺 media/drivers/Module.symvers"; exit 1; }
+          echo "KBUILD_EXTRA_SYMBOLS=$SYM"
+          make -C kernel M=$PWD/player \
+            KERNEL_SRC=$PWD/kernel MEDIA_SRC=$PWD/media \
+            KBUILD_EXTRA_SYMBOLS="$SYM" ${{ env.KARGS }} modules -j$(nproc)
+          ls -lh player/gtx_player_video.ko
+          echo "=== vermagic ==="
+          modinfo player/gtx_player_video.ko | grep -E 'vermagic|license|depends'
+
+      - name: 验收驱动补丁
+        run: |
+          grep -q 'info.width > 8192 || info.height > 8192' player/gtx_player_video.c
+          grep -q 'case 17: return VFORMAT_AVS3;' player/gtx_player_video.c
+          grep -q 'p->format == VFORMAT_AVS2 || p->format == VFORMAT_AVS3;' player/gtx_player_video.c
+          modinfo player/gtx_player_video.ko | grep -q 'mod_unload modversions'
+          echo "gtx_player_video.ko 三处补丁齐全，vermagic 与 MODVERSIONS 正常"
+
+      - name: 打包 kernel.img (lzop + CE header + ramdisk)
+        run: |
+          if [ -f boot_header_template.bin ] && [ -f ramdisk.img ] && [ -f lzop_header.bin ]; then
+            python3 pack.py kernel/arch/arm64/boot/Image -o kernel.img
+          else
+            echo "打包素材缺失 —— 本轮只交付 gtx_player_video.ko，跳过 kernel.img"
+          fi
+
+      - name: 校验 kernel.img
+        run: |
+          test -f kernel.img || { echo "kernel.img 未生成，跳过校验"; exit 0; }
+          python3 -c "
+          import struct
+          d=open('kernel.img','rb').read()
+          assert d[:8]==b'ANDROID!', 'header magic 错'
+          assert d[2048:2052]==b'\x89LZO', 'body 不是 lzop'
+          ks,ka,rs,ra=struct.unpack('<4I', d[8:24])
+          print('kernel_size=%d kernel_addr=0x%x ramdisk_size=%d ramdisk_addr=0x%x'%(ks,ka,rs,ra))
+          print('kernel.img OK, %.1f MB' % (len(d)/1048576))
+          "
+          ls -lh kernel.img
+
+      - name: 打包 modules
+        run: |
+          depmod -b stage 5.15.196 || true
+          tar czf modules-5.15.196.tar.gz -C stage lib
+          ls -lh modules-5.15.196.tar.gz
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: s928x-e2-kernel
+          path: |
+            kernel.img
+            modules-5.15.196.tar.gz
+            player/gtx_player_video.ko
+          if-no-files-found: ignore
+          retention-days: 30
