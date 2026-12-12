@@ -205,6 +205,8 @@ jobs:
           name: s928x-e2-kernel
           path: |
             kernel.img
+            kernel/arch/arm64/boot/Image
+            kernel/vmlinux
             modules-5.15.196.tar.gz
             player/gtx_player_video.ko
           if-no-files-found: ignore
