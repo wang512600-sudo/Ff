@@ -64,10 +64,10 @@ jobs:
           echo "=== 模块化前提（决定 vermagic 是否与 C1 内核一致）==="
           grep -E '^CONFIG_(MODVERSIONS|MODULES|PREEMPT|SMP|LOCALVERSION)=' .config
           grep -q '^CONFIG_MODVERSIONS=y' .config || { echo "MODVERSIONS 未开，vermagic 会对不上"; exit 1; }
-          # 关键：LOCALVERSION_AUTO 会在 vermagic 尾部加 '+'，
-          # 盒子上的内核是 "5.15.196"（无 +），带 + 的模块会被拒载
-          scripts/config --disable LOCALVERSION_AUTO
-          scripts/config --set-str LOCALVERSION ""
+          # 关键：setlocalversion 只要看到 .scmversion 就直接短路返回，
+          # 不再走 git describe 产生 '+'。盒子内核是 "5.15.196"（无 +），
+          # 带 + 的模块会被拒载。
+          : > .scmversion
           make ${{ env.KARGS }} olddefconfig
           REL=$(make ${{ env.KARGS }} -s kernelrelease)
           echo "kernelrelease=[$REL]"
