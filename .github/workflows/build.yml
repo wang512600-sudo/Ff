@@ -64,6 +64,14 @@ jobs:
           echo "=== 模块化前提（决定 vermagic 是否与 C1 内核一致）==="
           grep -E '^CONFIG_(MODVERSIONS|MODULES|PREEMPT|SMP|LOCALVERSION)=' .config
           grep -q '^CONFIG_MODVERSIONS=y' .config || { echo "MODVERSIONS 未开，vermagic 会对不上"; exit 1; }
+          # 关键：LOCALVERSION_AUTO 会在 vermagic 尾部加 '+'，
+          # 盒子上的内核是 "5.15.196"（无 +），带 + 的模块会被拒载
+          scripts/config --disable LOCALVERSION_AUTO
+          scripts/config --set-str LOCALVERSION ""
+          make ${{ env.KARGS }} olddefconfig
+          REL=$(make ${{ env.KARGS }} -s kernelrelease)
+          echo "kernelrelease=[$REL]"
+          test "$REL" = "5.15.196" || { echo "版本串不匹配，模块会加载失败"; exit 1; }
 
       - name: modules_prepare
         working-directory: kernel
@@ -159,6 +167,8 @@ jobs:
           grep -q 'case 17: return VFORMAT_AVS3;' player/gtx_player_video.c
           grep -q 'p->format == VFORMAT_AVS2 || p->format == VFORMAT_AVS3;' player/gtx_player_video.c
           modinfo player/gtx_player_video.ko | grep -q 'mod_unload modversions'
+          modinfo player/gtx_player_video.ko | grep -q 'vermagic:.*5\.15\.196 SMP' \
+            || { echo "vermagic 带 + 或其他后缀，盒子会拒载"; exit 1; }
           echo "gtx_player_video.ko 三处补丁齐全，vermagic 与 MODVERSIONS 正常"
 
       - name: 打包 kernel.img (lzop + CE header + ramdisk)
