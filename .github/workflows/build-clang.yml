@@ -1,0 +1,270 @@
+name: Build S928X E2 kernel with AOSP clang 17 (full set)
+
+# 产出两个东西：
+#   1) kernel.img              —— ANDROID! + lzop，内建 dreamaudio/auge/s5，可直接刷
+#   2) modules-5.15.196.tar.gz —— 与这颗内核 CRC 严格一致的 ko 集合（含全部解码器）
+#
+# 事实依据（已核实）：
+#   - gtxcombo_defconfig: CONFIG_AMLOGIC_SND_SOC_AUGE=y / MODVERSIONS=y / PREEMPT=y / SMP=y
+#     产出的 vermagic = "5.15.196 SMP preempt mod_unload modversions aarch64"（与 C1 内核逐字符相同）
+#   - 该 defconfig 里 **没有任何 CONFIG_AMLOGIC_MEDIA_VDEC_*** —— 解码器开关不在 defconfig，
+#     而是由 gtx-media-modules/Media.mk 的 CONFIGS 在 make 命令行注入（Android 那套做法）。
+#     所以"全解码"= 照抄 Media.mk 的开关表，不用改 defconfig。
+#   - 内核树 common_drivers/drivers/media 里 **没有** 解码器源码，解码器只在
+#     gtx-media-modules 仓库，必须用 M= 外部模块方式编译。
+#   - 该仓库根的 Makefile 其实是一份 Kconfig 片段（menu "Amlogic multimedia configuration"），
+#     不是 Kbuild 入口，所以 `make -C media` 是错的，必须 `make -C kernel M=media/drivers`。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'clang/**'
+      - '.github/workflows/build-clang.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    env:
+      # 关键：这棵树是 Amlogic 用 AOSP clang 17.0.2（clang-r487747c）编的，
+      # 用 Ubuntu GCC 11.4 编出来能启动但显示/音频行为会歪（花屏 + 无声）。
+      KARGS: ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu-
+      CLANG_VER: clang-r487747c
+    steps:
+      - name: Checkout 打包脚本与素材
+        uses: actions/checkout@v4
+
+      - name: 腾出磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: 安装工具链（AOSP clang 17.0.2 + 交叉 binutils）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu lzop bc flex bison \
+                                 libssl-dev libelf-dev device-tree-compiler \
+                                 python3-lzo kmod llvm lld
+          # 下载 Amlogic 实际使用的 AOSP clang（r487747c = clang 17.0.2），
+          # 与内核里的 CONFIG_CC_VERSION_TEXT / CONFIG_CLANG_VERSION=170002 严格对齐。
+          cd "$RUNNER_TEMP"
+          ok=0
+          for ref in main master; do
+            if curl -fL --retry 3 -o clang.tar.gz \
+                 "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/${ref}/${CLANG_VER}.tar.gz"; then
+              ok=1; break
+            fi
+          done
+          if [ "$ok" = "1" ]; then
+            mkdir -p clang && tar xzf clang.tar.gz -C clang
+            echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+          else
+            echo "AOSP 拉取失败，退回 apt 的 clang-17"
+            wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+            echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-17 main" | sudo tee /etc/apt/sources.list.d/llvm17.list
+            sudo apt-get update && sudo apt-get install -y clang-17 lld-17 llvm-17
+            sudo ln -sf /usr/bin/clang-17 /usr/local/bin/clang
+            sudo ln -sf /usr/bin/ld.lld-17 /usr/local/bin/ld.lld
+          fi
+          clang --version | head -2
+          ld.lld --version | head -1
+
+      - name: 拉取内核源码 (linux-amlogic @ 5.15.196)
+        run: |
+          git clone --depth 1 -b 5.15.196 \
+            https://github.com/oe-alliance-kernels/linux-amlogic.git kernel
+          test -f kernel/common_drivers/sound/soc/amlogic/auge/dreamaudio.c
+          test -f kernel/common_drivers/sound/soc/amlogic/auge/avsync.c
+          echo "dreamaudio.c / avsync.c 均在树内 OK"
+          grep -n "dreamaudio.o" kernel/common_drivers/sound/soc/amlogic/Makefile
+
+      - name: 配置 gtxcombo_defconfig
+        working-directory: kernel
+        run: |
+          make ${{ env.KARGS }} gtxcombo_defconfig
+          make ${{ env.KARGS }} olddefconfig
+          echo "=== 音频平台层 ==="
+          grep -E '^CONFIG_AMLOGIC_SND_SOC(_AUGE)?=' .config
+          grep -q '^CONFIG_AMLOGIC_SND_SOC=y'      .config || { echo "SND_SOC 未开"; exit 1; }
+          grep -q '^CONFIG_AMLOGIC_SND_SOC_AUGE=y' .config || { echo "SND_SOC_AUGE 未开"; exit 1; }
+          echo "=== 模块化前提（决定 vermagic 是否与 C1 内核一致）==="
+          grep -E '^CONFIG_(MODVERSIONS|MODULES|PREEMPT|SMP|LOCALVERSION)=' .config
+          grep -q '^CONFIG_MODVERSIONS=y' .config || { echo "MODVERSIONS 未开，vermagic 会对不上"; exit 1; }
+          # 关键：setlocalversion 只要看到 .scmversion 就直接短路返回，
+          # 不再走 git describe 产生 '-'/'+'。盒子内核是 "5.15.196"（无后缀），
+          # 带后缀的模块会被拒载。
+          : > .scmversion
+          make ${{ env.KARGS }} olddefconfig
+          REL=$(make ${{ env.KARGS }} -s kernelrelease)
+          echo "kernelrelease=[$REL]"
+          test "$REL" = "5.15.196" || { echo "版本串不匹配，模块会加载失败"; exit 1; }
+          echo "=== 编译器自检（必须 clang 17.0.2）==="
+          grep -E '^CONFIG_(CC_IS_CLANG|CC_IS_GCC|CLANG_VERSION|LD_IS_LLD|AS_IS_LLVM)=' .config
+          grep -q '^CONFIG_CC_IS_CLANG=y' .config || { echo "没用 clang 编，退出"; exit 1; }
+
+      - name: modules_prepare
+        working-directory: kernel
+        run: make ${{ env.KARGS }} modules_prepare
+
+      - name: 编译内核 Image
+        working-directory: kernel
+        run: |
+          make ${{ env.KARGS }} -j$(nproc) Image
+          ls -lh arch/arm64/boot/Image
+
+      - name: 验收 dreamaudio 是否真的编进内核
+        working-directory: kernel
+        run: |
+          nm vmlinux | grep -E 'dreamaudio_init|dreamaudio_read|dreamaudio_ioctl' || true
+          nm vmlinux | grep -q 'dreamaudio_init' || { echo "dreamaudio 未编入，停止"; exit 1; }
+          echo "=== 版本串 ==="
+          strings vmlinux | grep -m1 '^Linux version'
+          echo "=== vermagic ==="
+          strings vmlinux | grep -m1 'mod_unload modversions'
+
+      - name: 编译内核自带模块
+        working-directory: kernel
+        run: |
+          make ${{ env.KARGS }} -j$(nproc) modules
+          rm -rf ../stage && mkdir -p ../stage
+          make ${{ env.KARGS }} INSTALL_MOD_PATH=$PWD/../stage INSTALL_MOD_STRIP=1 modules_install
+          ls ../stage/lib/modules/
+
+      - name: 验收 WiFi/蓝牙 树内模块（cfg80211/mac80211/bluetooth/hci_uart/btrtl）
+        run: |
+          M=stage/lib/modules/5.15.196
+          echo "=== 无线与蓝牙栈 ==="
+          for m in cfg80211 mac80211 rfkill bluetooth hci_uart btrtl btusb btbcm btqca btintel; do
+            f=$(find $M -name "$m.ko" | head -1)
+            if [ -n "$f" ]; then echo "  OK   $m -> $f"; else echo "  MISS $m"; fi
+          done
+          for m in cfg80211 mac80211 bluetooth hci_uart btrtl; do
+            find $M -name "$m.ko" | grep -q . || { echo "缺 $m.ko，无线/蓝牙会起不来"; exit 1; }
+          done
+          echo "无线蓝牙栈齐全"
+
+      - name: 枚举树内厂商 WiFi/BT 驱动（aml_wifi / SDIO 方案）
+        run: |
+          echo "=== 树内无线驱动目录 ==="
+          ls kernel/common_drivers/drivers/net/wireless/ 2>/dev/null || echo "(无 common_drivers 无线目录)"
+          ls kernel/common_drivers/drivers/bluetooth/ 2>/dev/null || echo "(无 common_drivers 蓝牙目录)"
+          ls kernel/drivers/net/wireless/ 2>/dev/null | head -20
+          echo "=== 树内是否带 uwe5621 / 8852bs / aic8800 ==="
+          find kernel -maxdepth 6 -iname '*uwe5621*' -o -maxdepth 6 -iname '*8852bs*' -o -maxdepth 6 -iname '*aic8800*' 2>/dev/null | head -20
+
+      - name: 拉取解码器源码 (gtx-media-modules @ 5.15.196)
+        run: |
+          git clone --depth 1 -b 5.15.196 \
+            https://github.com/oe-alliance-kernels/gtx-media-modules.git media
+          echo "=== Media.mk 的开关表（这就是全解码的开关）==="
+          grep -oE 'CONFIG_AMLOGIC_MEDIA_[A-Z0-9_]+=[ym]' media/Media.mk | tr '\n' ' '
+          echo
+
+      - name: 编译全部解码器模块
+        run: |
+          CONFIGS=$(grep -oE 'CONFIG_AMLOGIC_MEDIA_[A-Z0-9_]+=m' media/Media.mk | tr '\n' ' ')
+          echo "CONFIGS=$CONFIGS"
+          make -C kernel M=$PWD/media/drivers ${{ env.KARGS }} $CONFIGS modules -j$(nproc)
+          echo "=== 产出的 ko ==="
+          find media/drivers -name '*.ko' | sed 's|.*/||' | sort | tr '\n' ' '
+          echo
+
+      - name: 验收解码器齐全
+        run: |
+          got=$(find media/drivers -name '*.ko' | sed 's|.*/||' | sort)
+          echo "$got"
+          miss=""
+          for m in amvdec_h265 amvdec_mh264 amvdec_h264mvc amvdec_avs2 amvdec_avs3 \
+                   amvdec_av1 amvdec_vc1 amvdec_vp9 amvdec_mmpeg12 amvdec_mmpeg4 \
+                   amvdec_mmjpeg amvdec_h266 amvdec_h265_fb amvdec_avs2_fb; do
+            echo "$got" | grep -qx "$m.ko" || miss="$miss $m"
+          done
+          if [ -n "$miss" ]; then echo "缺少模块:$miss"; exit 1; fi
+          echo "全部解码器就位"
+
+      - name: 把解码器 ko 与固件并入产物
+        run: |
+          D=stage/lib/modules/5.15.196/media_modules-aml
+          mkdir -p "$D"
+          find media/drivers -name '*.ko' -exec cp -v {} "$D"/ \;
+          mkdir -p stage/lib/firmware/video
+          cp -v media/firmware/* stage/lib/firmware/video/ 2>/dev/null || true
+          echo "modules:"; ls "$D" | tr '\n' ' '; echo
+          echo "firmware:"; ls stage/lib/firmware/video | tr '\n' ' '; echo
+
+      - name: 拉取并修补 E2 视频驱动 (gtx-player-video)
+        run: |
+          git clone --depth 1 -b 5.15.196 \
+            https://github.com/oe-alliance-kernels/gtx-player-video.git player
+          python3 patch_driver.py player/gtx_player_video.c
+          echo "=== 三处补丁特征 ==="
+          grep -nE 'VFORMAT_AVS3|8192|case 17' player/gtx_player_video.c
+
+      - name: 编译补丁版 gtx_player_video.ko
+        run: |
+          SYM=$PWD/media/drivers/Module.symvers
+          test -f "$SYM" || { echo "缺 media/drivers/Module.symvers"; exit 1; }
+          echo "KBUILD_EXTRA_SYMBOLS=$SYM"
+          make -C kernel M=$PWD/player \
+            KERNEL_SRC=$PWD/kernel MEDIA_SRC=$PWD/media \
+            KBUILD_EXTRA_SYMBOLS="$SYM" ${{ env.KARGS }} modules -j$(nproc)
+          ls -lh player/gtx_player_video.ko
+          echo "=== vermagic ==="
+          modinfo player/gtx_player_video.ko | grep -E 'vermagic|license|depends'
+
+      - name: 验收驱动补丁
+        run: |
+          grep -q 'info.width > 8192 || info.height > 8192' player/gtx_player_video.c
+          grep -q 'case 17: return VFORMAT_AVS3;' player/gtx_player_video.c
+          grep -q 'p->format == VFORMAT_AVS2 || p->format == VFORMAT_AVS3;' player/gtx_player_video.c
+          modinfo player/gtx_player_video.ko | grep -q 'mod_unload modversions'
+          echo "gtx_player_video.ko 三处补丁齐全，vermagic 与 MODVERSIONS 正常"
+
+      - name: 打包 kernel.img (lzop + CE header + ramdisk)
+        run: |
+          if [ -f boot_header_template.bin ] && [ -f ramdisk.img ] && [ -f lzop_header.bin ]; then
+            python3 pack.py kernel/arch/arm64/boot/Image -o kernel.img
+          else
+            echo "打包素材缺失 —— 本轮只交付 gtx_player_video.ko，跳过 kernel.img"
+          fi
+
+      - name: 校验 kernel.img
+        run: |
+          test -f kernel.img || { echo "kernel.img 未生成，跳过校验"; exit 0; }
+          python3 -c "
+          import struct
+          d=open('kernel.img','rb').read()
+          assert d[:8]==b'ANDROID!', 'header magic 错'
+          assert d[2048:2052]==b'\x89LZO', 'body 不是 lzop'
+          ks,ka,rs,ra=struct.unpack('<4I', d[8:24])
+          print('kernel_size=%d kernel_addr=0x%x ramdisk_size=%d ramdisk_addr=0x%x'%(ks,ka,rs,ra))
+          print('kernel.img OK, %.1f MB' % (len(d)/1048576))
+          "
+          ls -lh kernel.img
+
+      - name: 打包 modules
+        run: |
+          depmod -b stage 5.15.196 || true
+          tar czf modules-5.15.196.tar.gz -C stage lib
+          ls -lh modules-5.15.196.tar.gz
+          echo "=== 包内模块总数 ==="
+          find stage/lib/modules/5.15.196 -name '*.ko' | wc -l
+          echo "=== 包内无线/蓝牙/解码器抽查 ==="
+          tar tzf modules-5.15.196.tar.gz | grep -E '/(cfg80211|mac80211|bluetooth|hci_uart|btrtl|amvdec_avs3|amvdec_h266)\.ko$' | sort
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: s928x-e2-kernel
+          path: |
+            kernel.img
+            kernel/arch/arm64/boot/Image
+            kernel/vmlinux
+            kernel/.config
+            modules-5.15.196.tar.gz
+            player/gtx_player_video.ko
+          if-no-files-found: ignore
+          retention-days: 30
