@@ -141,17 +141,20 @@ jobs:
           echo "modules:"; ls "$D" | tr '\n' ' '; echo
           echo "firmware:"; ls stage/lib/firmware/video | tr '\n' ' '; echo
 
-      - name: 编译 RTL8852BE WiFi 驱动 (rtl8852be)
+      - name: 并入厂商 WiFi/BT 模块（8852BE，Amlogic 定制版）
         run: |
-          git clone --depth 1 https://github.com/HRex39/rtl8852be.git rtl8852be
-          cd rtl8852be
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-               KSRC=$PWD/../kernel -j$(nproc) modules
-          ls -lh 8852be.ko
-          modinfo 8852be.ko | grep -E 'filename|name|vermagic|depends' || true
-          cd ..
-          mkdir -p stage/lib/modules/5.15.196/extra
-          cp -v rtl8852be/8852be.ko stage/lib/modules/5.15.196/extra/
+          # 盒子实测可用的不是 HRex39 的通用 rtl8852be，而是 Amlogic 定制版
+          # 8852be.ko + rtkm.ko（8852be 依赖 rtkm，通用版没有这层）。
+          # 通用版即使编过也配不上 10ec:b852 这颗，故不再源码编译，改为并入现成模块。
+          D=stage/lib/modules/5.15.196/wifi8852
+          mkdir -p "$D"
+          if compgen -G "vendor-wifi/*.ko" > /dev/null; then
+            cp -v vendor-wifi/*.ko "$D"/
+            for f in "$D"/*.ko; do modinfo "$f" | grep -E 'vermagic|depends' || true; done
+          else
+            echo "::warning::仓库里没有 vendor-wifi/*.ko，本轮不并入 8852BE 厂商模块"
+          fi
+          ls -l "$D" || true
 
       - name: 拉取并修补 E2 视频驱动 (gtx-player-video)
         run: |

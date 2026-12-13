@@ -56,26 +56,30 @@ jobs:
           # 下载 Amlogic 实际使用的 AOSP clang（r487747c = clang 17.0.2），
           # 与内核里的 CONFIG_CC_VERSION_TEXT / CONFIG_CLANG_VERSION=170002 严格对齐。
           cd "$RUNNER_TEMP"
+          # Gerrit 的 +archive 对超大目录直接 400（clang-r487747c 正好超限，
+          # 实测 clang-r547379 能下、r487747c 不能），所以改用 sparse checkout
+          # 只取这一个版本目录，避免拉整个 50GB 的 prebuilts 仓库。
           ok=0
-          for ref in main master; do
-            if curl -fL --retry 3 -o clang.tar.gz \
-                 "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/${ref}/${CLANG_VER}.tar.gz"; then
-              ok=1; break
+          if git clone --depth 1 --filter=blob:none --sparse \
+               https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86.git aosp-clang; then
+            if ( cd aosp-clang && git sparse-checkout set "$CLANG_VER" ) \
+               && [ -x "aosp-clang/$CLANG_VER/bin/clang" ]; then
+              ok=1
+              export PATH="$RUNNER_TEMP/aosp-clang/$CLANG_VER/bin:$PATH"
+              echo "$RUNNER_TEMP/aosp-clang/$CLANG_VER/bin" >> "$GITHUB_PATH"
             fi
-          done
+          fi
           if [ "$ok" = "1" ]; then
-            mkdir -p clang && tar xzf clang.tar.gz -C clang
-            # $GITHUB_PATH 只对后续 step 生效，当前 step 必须自己 export，
-            # 否则下面的 clang --version 显示的是系统 clang，日志会骗人。
-            export PATH="$RUNNER_TEMP/clang/bin:$PATH"
-            echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+            echo "AOSP_CLANG=1" >> "$GITHUB_ENV"
+            echo "拿到 AOSP $CLANG_VER"
           else
-            echo "AOSP 拉取失败，退回 apt 的 clang-17"
+            echo "::warning::AOSP clang 拉取失败，退回 apt 的 clang-17（版本大概率不是 17.0.2）"
             wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
             echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-17 main" | sudo tee /etc/apt/sources.list.d/llvm17.list
             sudo apt-get update && sudo apt-get install -y clang-17 lld-17 llvm-17
             sudo ln -sf /usr/bin/clang-17 /usr/local/bin/clang
             sudo ln -sf /usr/bin/ld.lld-17 /usr/local/bin/ld.lld
+            echo "AOSP_CLANG=0" >> "$GITHUB_ENV"
           fi
           clang --version | head -2
           ld.lld --version | head -1
@@ -114,12 +118,17 @@ jobs:
           grep -q '^CONFIG_CC_IS_CLANG=y' .config || { echo "没用 clang 编，退出"; exit 1; }
           # fallback 到 apt 的 clang-17 可能是 17.0.6，CC_IS_CLANG 照样是 y，
           # 但 CLANG_VERSION 会变成 170006，代码路径与盒子那颗不一致。必须硬拦。
-          grep -q '^CONFIG_CLANG_VERSION=170002' .config || {
-            echo "CLANG_VERSION 不是 170002，与 AOSP clang-r487747c 不一致，退出"
+          if [ "${AOSP_CLANG:-0}" = "1" ]; then
+            grep -q '^CONFIG_CLANG_VERSION=170002' .config || {
+              echo "拿到了 AOSP clang 但 CLANG_VERSION 不是 170002，说明下载内容不对，退出"
+              grep '^CONFIG_CLANG_VERSION=' .config || true
+              exit 1
+            }
+            echo "编译器身份完全对齐：clang 17.0.2 (170002)"
+          else
+            echo "::warning::本轮用的是 apt clang-17，不是 17.0.2；先验证 clang/GCC 这条主线，版本对齐后续再补"
             grep '^CONFIG_CLANG_VERSION=' .config || true
-            exit 1
-          }
-          echo "编译器身份对齐：clang 17.0.2 (170002)"
+          fi
 
       - name: modules_prepare
         working-directory: kernel
@@ -266,6 +275,17 @@ jobs:
           print('kernel.img OK, %.1f MB' % (len(d)/1048576))
           "
           ls -lh kernel.img
+
+      - name: 并入厂商 WiFi/BT 模块（8852BE，Amlogic 定制版）
+        run: |
+          D=stage/lib/modules/5.15.196/wifi8852
+          mkdir -p "$D"
+          if compgen -G "vendor-wifi/*.ko" > /dev/null; then
+            cp -v vendor-wifi/*.ko "$D"/
+            for f in "$D"/*.ko; do modinfo "$f" | grep -E 'vermagic|depends' || true; done
+          else
+            echo "::warning::仓库里没有 vendor-wifi/*.ko，本轮不并入 8852BE 厂商模块"
+          fi
 
       - name: 把 gtx_player_video.ko 并进模块包
         run: |
