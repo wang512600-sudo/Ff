@@ -22,6 +22,11 @@ on:
     paths:
       - 'clang/**'
       - '.github/workflows/build-clang.yml'
+      - 'pack.py'
+      - 'patch_driver.py'
+      - 'boot_header_template.bin'
+      - 'lzop_header.bin'
+      - 'ramdisk.img'
 
 jobs:
   build:
@@ -60,6 +65,9 @@ jobs:
           done
           if [ "$ok" = "1" ]; then
             mkdir -p clang && tar xzf clang.tar.gz -C clang
+            # $GITHUB_PATH 只对后续 step 生效，当前 step 必须自己 export，
+            # 否则下面的 clang --version 显示的是系统 clang，日志会骗人。
+            export PATH="$RUNNER_TEMP/clang/bin:$PATH"
             echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
           else
             echo "AOSP 拉取失败，退回 apt 的 clang-17"
@@ -104,6 +112,14 @@ jobs:
           echo "=== 编译器自检（必须 clang 17.0.2）==="
           grep -E '^CONFIG_(CC_IS_CLANG|CC_IS_GCC|CLANG_VERSION|LD_IS_LLD|AS_IS_LLVM)=' .config
           grep -q '^CONFIG_CC_IS_CLANG=y' .config || { echo "没用 clang 编，退出"; exit 1; }
+          # fallback 到 apt 的 clang-17 可能是 17.0.6，CC_IS_CLANG 照样是 y，
+          # 但 CLANG_VERSION 会变成 170006，代码路径与盒子那颗不一致。必须硬拦。
+          grep -q '^CONFIG_CLANG_VERSION=170002' .config || {
+            echo "CLANG_VERSION 不是 170002，与 AOSP clang-r487747c 不一致，退出"
+            grep '^CONFIG_CLANG_VERSION=' .config || true
+            exit 1
+          }
+          echo "编译器身份对齐：clang 17.0.2 (170002)"
 
       - name: modules_prepare
         working-directory: kernel
@@ -153,14 +169,20 @@ jobs:
           ls kernel/common_drivers/drivers/bluetooth/ 2>/dev/null || echo "(无 common_drivers 蓝牙目录)"
           ls kernel/drivers/net/wireless/ 2>/dev/null | head -20
           echo "=== 树内是否带 uwe5621 / 8852bs / aic8800 ==="
-          find kernel -maxdepth 6 -iname '*uwe5621*' -o -maxdepth 6 -iname '*8852bs*' -o -maxdepth 6 -iname '*aic8800*' 2>/dev/null | head -20
+          find kernel -maxdepth 6 \
+            \( -iname '*uwe5621*' -o -iname '*8852bs*' -o -iname '*aic8800*' \
+               -o -iname '*8852be*' -o -iname '*mt7668*' \) \
+            2>/dev/null | head -20 || true
 
       - name: 拉取解码器源码 (gtx-media-modules @ 5.15.196)
         run: |
           git clone --depth 1 -b 5.15.196 \
             https://github.com/oe-alliance-kernels/gtx-media-modules.git media
-          echo "=== Media.mk 的开关表（这就是全解码的开关）==="
-          grep -oE 'CONFIG_AMLOGIC_MEDIA_[A-Z0-9_]+=[ym]' media/Media.mk | tr '\n' ' '
+          echo "=== Media.mk 里 =m 的项（会被编成 .ko）==="
+          grep -oE 'CONFIG_AMLOGIC_MEDIA_[A-Z0-9_]+=m' media/Media.mk | tr '\n' ' '
+          echo
+          echo "=== Media.mk 里 =y 的项（内置进内核，不会出 .ko，验收时不算缺）==="
+          grep -oE 'CONFIG_AMLOGIC_MEDIA_[A-Z0-9_]+=y' media/Media.mk | tr '\n' ' '
           echo
 
       - name: 编译全部解码器模块
@@ -225,15 +247,15 @@ jobs:
 
       - name: 打包 kernel.img (lzop + CE header + ramdisk)
         run: |
-          if [ -f boot_header_template.bin ] && [ -f ramdisk.img ] && [ -f lzop_header.bin ]; then
-            python3 pack.py kernel/arch/arm64/boot/Image -o kernel.img
-          else
-            echo "打包素材缺失 —— 本轮只交付 gtx_player_video.ko，跳过 kernel.img"
-          fi
+          for f in boot_header_template.bin ramdisk.img lzop_header.bin pack.py; do
+            [ -f "$f" ] || { echo "打包素材缺失: $f（kernel.img 是主产物，不能静默跳过）"; exit 1; }
+          done
+          python3 pack.py kernel/arch/arm64/boot/Image -o kernel.img
+          test -f kernel.img || { echo "pack.py 没产出 kernel.img"; exit 1; }
 
       - name: 校验 kernel.img
         run: |
-          test -f kernel.img || { echo "kernel.img 未生成，跳过校验"; exit 0; }
+          test -f kernel.img || { echo "kernel.img 未生成"; exit 1; }
           python3 -c "
           import struct
           d=open('kernel.img','rb').read()
@@ -244,6 +266,13 @@ jobs:
           print('kernel.img OK, %.1f MB' % (len(d)/1048576))
           "
           ls -lh kernel.img
+
+      - name: 把 gtx_player_video.ko 并进模块包
+        run: |
+          D=stage/lib/modules/5.15.196/media_modules-aml
+          mkdir -p "$D"
+          cp -v player/gtx_player_video.ko "$D"/
+          ls -l "$D"/gtx_player_video.ko
 
       - name: 打包 modules
         run: |
@@ -264,6 +293,9 @@ jobs:
             kernel/arch/arm64/boot/Image
             kernel/vmlinux
             kernel/.config
+            kernel/Module.symvers
+            kernel/System.map
+            media/drivers/Module.symvers
             modules-5.15.196.tar.gz
             player/gtx_player_video.ko
           if-no-files-found: ignore
