@@ -27,6 +27,7 @@ on:
       - 'boot_header_template.bin'
       - 'lzop_header.bin'
       - 'ramdisk.img'
+      - 'vendor-wifi/**'
 
 jobs:
   build:
