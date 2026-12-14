@@ -24,6 +24,7 @@ on:
       - '.github/workflows/build-clang.yml'
       - 'pack.py'
       - 'patch_driver.py'
+      - 'patch_fbdev.py'
       - 'boot_header_template.bin'
       - 'lzop_header.bin'
       - 'ramdisk.img'
@@ -94,6 +95,18 @@ jobs:
           echo "dreamaudio.c / avsync.c 均在树内 OK"
           grep -n "dreamaudio.o" kernel/common_drivers/sound/soc/amlogic/Makefile
 
+      - name: 给 fbdev 打 free_scale 补丁（去掉 gtx-combo 机器名依赖）
+        run: |
+          F=kernel/common_drivers/drivers/drm/meson_fbdev.c
+          test -f "$F" || { echo "找不到 $F"; exit 1; }
+          python3 patch_fbdev.py "$F"
+          echo "=== 补丁后关键行 ==="
+          grep -n 'if (!fbinfo->node)' "$F"
+          grep -n 'hdisplay < 3840 && info->node != 0' "$F"
+          grep -n 'if (info->node != 0) {' "$F"
+          echo "=== 确认不再有生效的 gtx-combo 判断（注释除外）==="
+          grep -n 'of_machine_is_compatible("gtmedia,gtx-combo")' "$F" | grep -v '^\s*\*' || echo "(无)"
+
       - name: 配置 gtxcombo_defconfig
         working-directory: kernel
         run: |
@@ -140,6 +153,19 @@ jobs:
         run: |
           make ${{ env.KARGS }} -j$(nproc) Image
           ls -lh arch/arm64/boot/Image
+
+      - name: 验收 free_scale / window_axis 是否编进内核
+        working-directory: kernel
+        run: |
+          for sym in window_axis free_scale gtx_osd_group; do
+            n=$(strings -a arch/arm64/boot/Image | grep -c "^$sym$" || true)
+            echo "  $sym -> $n"
+          done
+          strings -a arch/arm64/boot/Image | grep -qx 'window_axis' || {
+            echo "window_axis 没编进去，fb0 不会有解耦节点"; exit 1; }
+          strings -a arch/arm64/boot/Image | grep -qx 'free_scale' || {
+            echo "free_scale 没编进去"; exit 1; }
+          echo "解耦节点已编入 Image"
 
       - name: 验收 dreamaudio 是否真的编进内核
         working-directory: kernel
