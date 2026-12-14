@@ -29,6 +29,46 @@ import os
 
 TARGET = "common_drivers/drivers/drm/meson_fbdev.c"
 
+# E) window_axis_show 不再用 crtc mode 兜底
+#    原逻辑在 osd_pending 为 0 时返回 crtc mode 的 w-1/h-1，导致
+#    fbscaled 里 "cat window_axis" 恰好等于它要写的值 -> 跳过写入
+#    -> osd_pending 保持 0 -> 随后写 free_scale 被 EINVAL 拒绝 -> 解耦开不起来。
+OLD_E = """	struct drm_rect r;
+	int w = 0, h = 0;
+
+	drm_modeset_lock_all(helper->dev);
+	r = fbdev->osd_pending;
+	if (!r.x2 && !r.y2 && fbdev->modeset.crtc) {
+		drm_mode_get_hv_timing(&fbdev->modeset.crtc->mode, &w, &h);
+		r.x2 = max(w - 1, 0);
+		r.y2 = max(h - 1, 0);
+	}
+	drm_modeset_unlock_all(helper->dev);"""
+NEW_E = """	struct drm_rect r;
+
+	drm_modeset_lock_all(helper->dev);
+	r = fbdev->osd_pending;
+	drm_modeset_unlock_all(helper->dev);"""
+
+# F) free_scale 容错：E2 只写 free_scale 不写 window_axis 时默认整屏
+OLD_F = """	if (enable && (!w || !h || !fbdev->osd_pending.x2 || !fbdev->osd_pending.y2)) {
+		drm_modeset_unlock_all(helper->dev);
+		unlock_fb_info(info);
+		return -EINVAL;
+	}"""
+NEW_F = """	if (enable && (!w || !h)) {
+		drm_modeset_unlock_all(helper->dev);
+		unlock_fb_info(info);
+		return -EINVAL;
+	}
+	/* E2 可能只写 free_scale 而不写 window_axis：默认整屏缩放 */
+	if (enable && (!fbdev->osd_pending.x2 || !fbdev->osd_pending.y2)) {
+		fbdev->osd_pending.x1 = 0;
+		fbdev->osd_pending.y1 = 0;
+		fbdev->osd_pending.x2 = max(w - 1, 0);
+		fbdev->osd_pending.y2 = max(h - 1, 0);
+	}"""
+
 OLD_A = '''		if (!fbinfo->node && of_machine_is_compatible("gtmedia,gtx-combo")) {'''
 NEW_A = '''		/* 原条件要求 of_machine_is_compatible("gtmedia,gtx-combo")，
 		 * 但实际 DTB 是 "gtmedia,gt-combo"，永远不成立，节点从未注册。
@@ -87,6 +127,8 @@ def main():
         ("B pan_display 回退", OLD_B, NEW_B, "去掉机器名依赖"),
         ("C set_par 跳过判断", OLD_C, NEW_C, "改为只看 fb0"),
         ("D 卸载对称条件", OLD_D, NEW_D, "改为只看 fb0"),
+        ("E window_axis 读回真实值", OLD_E, NEW_E, "去掉 crtc mode 兜底"),
+        ("F free_scale 容错整屏", OLD_F, NEW_F, "未设 window_axis 时默认全屏"),
     ]
 
     for name, old, new, desc in patches:
@@ -123,6 +165,10 @@ def main():
             print("FATAL: %s 不见了" % must); ok = False
     if "if (!fbinfo->node) {" not in chk:
         print("FATAL: 注册条件未生效"); ok = False
+    if "if (!r.x2 && !r.y2 && fbdev->modeset.crtc)" in chk:
+        print("FATAL: window_axis_show 兜底逻辑还在"); ok = False
+    if "E2 可能只写 free_scale 而不写 window_axis" not in chk:
+        print("FATAL: free_scale 容错未生效"); ok = False
     print("自检: %s" % ("通过" if ok else "失败"))
     return 0 if ok else 1
 
