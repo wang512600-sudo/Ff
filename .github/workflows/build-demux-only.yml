@@ -14,7 +14,9 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
-      KARGS: ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+      # LOCALVERSION must be explicitly set (even empty) or scripts/setlocalversion
+      # appends a dirty-tree '+' and the ko will not load on the box.
+      KARGS: "ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION="
 
     steps:
       - name: Checkout 构建脚本
@@ -59,6 +61,8 @@ jobs:
           ls -lh "$KO"
           echo "=== vermagic ==="
           modinfo "$KO" | grep -E '^(filename|vermagic|depends):'
+          modinfo "$KO" | grep -q '^vermagic:.*5\.15\.196 SMP preempt mod_unload modversions aarch64$' || {
+            echo "vermagic 不匹配（常见原因是 5.15.196+ 的多余加号）"; exit 1; }
           echo "=== 二进制补丁特征 ==="
           grep -a -q 'gtx_set_demux_source' "$KO" || {
             echo "ko 里没有 gtx_set_demux_source"; exit 1; }
