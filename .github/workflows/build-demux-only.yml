@@ -1,0 +1,75 @@
+name: Build patched amlogic-dvb-demux only
+
+# 只编译一个部件：S928X 内核树里的 amlogic-dvb-demux.ko。
+# 用途：给 E2 原生 TS 播放补 DMX_SET_SOURCE_LEGACY / set_legacy_source 回调。
+# 不编译 kernel.img，不编译全量解码器，不碰 gtx_player_video。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      KARGS: ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+
+    steps:
+      - name: Checkout 构建脚本
+        uses: actions/checkout@v4
+
+      - name: 安装交叉编译工具链
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc flex bison \
+                                 libssl-dev libelf-dev kmod
+
+      - name: 拉取内核源码
+        run: |
+          git clone --depth 1 -b 5.15.196 \
+            https://github.com/oe-alliance-kernels/linux-amlogic.git kernel
+          test -f kernel/common_drivers/drivers/dvb/demux/aml_dmx.c
+
+      - name: 配置内核并准备模块编译环境
+        working-directory: kernel
+        run: |
+          make ${{ env.KARGS }} gtxcombo_defconfig
+          make ${{ env.KARGS }} olddefconfig
+          grep -q '^CONFIG_AMLOGIC_DVB_DMX=m' .config || {
+            echo "CONFIG_AMLOGIC_DVB_DMX 不是 =m，停止"; exit 1; }
+          make ${{ env.KARGS }} modules_prepare
+
+      - name: 给 demux 补 GTX legacy source 回调
+        run: |
+          python3 patch_demux_gtx_source.py \
+            kernel/common_drivers/drivers/dvb/demux/aml_dmx.c
+          echo "=== 补丁特征 ==="
+          grep -nE 'gtx_set_demux_source|set_legacy_source|DMX_SOURCE_DVR0' \
+            kernel/common_drivers/drivers/dvb/demux/aml_dmx.c
+
+      - name: 只编译 amlogic-dvb-demux.ko
+        run: |
+          make -C kernel ${{ env.KARGS }} \
+            M=$PWD/kernel/common_drivers/drivers/dvb/demux \
+            modules -j$(nproc)
+          KO=kernel/common_drivers/drivers/dvb/demux/amlogic-dvb-demux.ko
+          test -f "$KO" || { echo "ko 未生成"; exit 1; }
+          ls -lh "$KO"
+          echo "=== vermagic ==="
+          modinfo "$KO" | grep -E '^(filename|vermagic|depends):'
+          echo "=== 二进制补丁特征 ==="
+          grep -a -q 'gtx_set_demux_source' "$KO" || {
+            echo "ko 里没有 gtx_set_demux_source"; exit 1; }
+          grep -a -q 'gtmedia,gtx-combo' "$KO" || {
+            echo "ko 里没有 gtmedia,gtx-combo"; exit 1; }
+          echo "单模块补丁验收通过"
+
+      - name: 上传 ko
+        uses: actions/upload-artifact@v4
+        with:
+          name: patched-amlogic-dvb-demux
+          path: kernel/common_drivers/drivers/dvb/demux/amlogic-dvb-demux.ko
+          if-no-files-found: error
+          retention-days: 30
