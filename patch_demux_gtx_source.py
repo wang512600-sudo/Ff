@@ -68,6 +68,13 @@ static int gtx_set_demux_source(struct dmxdev *dmxdev, unsigned int source)
 			return -EOPNOTSUPP;
 		if (pdmx->id > DMA_7)
 			return -EOPNOTSUPP;
+		/* DVB core refuses O_WRONLY dvr open when a legacy source callback
+		 * exists and the demux frontend is still DMX_MEMORY_FE.  E2 writes
+		 * TS through dmx.write/_dmx_write_from_user, so the mem frontend is
+		 * not needed on the DVR path; drop it before dvr2 is opened.
+		 */
+		if (dmxdev->demux->frontend)
+			dmxdev->demux->disconnect_frontend(dmxdev->demux);
 		hw_source = DMA_0 + pdmx->id;
 		_dmx_set_input(&pdmx->dmx_ext.dmx, INPUT_DEMOD);
 	} else {
