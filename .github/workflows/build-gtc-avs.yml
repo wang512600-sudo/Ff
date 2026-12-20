@@ -1,0 +1,154 @@
+name: Build GTC decoder modules (full set, 905X3 / original openATV 20261215 aligned)
+
+# 给 GTC 原版 openATV 镜像（gtcombo 20261215，5.15.196，GCC 16.2，无 SCS）
+# 按全套补编 11 个原版缺失的解码模块：
+#   AVS: amvdec_mavs(AVS+)、amvdec_avs2、amvdec_avs2_fb、amvdec_avs3
+#   AV1: amvdec_av1、amvdec_av1_fb
+#   H.264 MVC: amvdec_h264mvc    H.265 fb: amvdec_h265_fb    H.266: amvdec_h266
+#   VC-1: amvdec_vc1             VP9 fb: amvdec_vp9_fb
+# （原版 73 个模块——extra 28 + kernel 45——里已有的 amvdec_debug_port/h265/mh264/mmjpeg/mmpeg12/mmpeg4/vp9 等不替换、不重编）
+#
+# 关键点：
+#   - 原版 defconfig(gtxcombo_defconfig) 里 CONFIG_SHADOW_CALL_STACK=y 且 CC_IS_CLANG=y，
+#     用 clang 编出来的 ko 全部带 -fsanitize=shadow-call-stack；原版内核是 GCC 编的、没有 SCS，
+#     x18 不是影子栈指针，一 insmod 就在 init_module 返回时 panic（x18=0xa → 访问 0x2）。
+#   - 这里改用 GCC 编译（和原版内核同编译器家族，SCS 自动关闭），并再显式
+#     scripts/config --disable SHADOW_CALL_STACK 兜底；脚本验收机器码 SCS 弹栈指令为 0。
+#   - 编完用 align_crc.py 把 __versions 对齐到原版 GTC 内核的 CRC 集
+#     (module_layout=0xd0033066，目标表 gtc_target_crc.json 取自原版 Image 的 __kcrctab + 原版模块导出符号)。
+#
+# 本副本相对 Downloads 原始 build-gtc-avs.yml 改了 2 处（见 README.md「相对原文件的改动」）：
+#   1) 编译步补 CONFIG_AMLOGIC_MEDIA_VDEC_AVS_MULTI=m（否则 amvdec_mavs 不编、收集步 MISS）
+#   2) 编译步补 EXTRA_CFLAGS 头文件路径 -I$PWD/media/drivers/include（官方根 Makefile 的 EXTRA_INCLUDE）
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    env:
+      KARGS: ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 腾出磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: 安装工具链（Ubuntu GCC aarch64）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu lzop bc flex bison \
+                                 libssl-dev libelf-dev device-tree-compiler \
+                                 python3-lzo kmod
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: 拉取内核源码 (linux-amlogic @ 5.15.196) 与解码器源码 (gtx-media-modules @ 5.15.196)
+        run: |
+          git clone --depth 1 -b 5.15.196 \
+            https://github.com/oe-alliance-kernels/linux-amlogic.git kernel
+          git clone --depth 1 -b 5.15.196 \
+            https://github.com/oe-alliance-kernels/gtx-media-modules.git media
+          grep -oE 'CONFIG_AMLOGIC_MEDIA_[A-Z0-9_]+=[ym]' media/Media.mk | tr '\n' ' '; echo
+
+      - name: 配置 gtxcombo_defconfig —— GCC + 关闭 SCS
+        working-directory: kernel
+        run: |
+          make ${{ env.KARGS }} gtxcombo_defconfig
+          # 关键：去掉影子调用栈，否则模块在 GCC 内核上 init_module 返回即 panic
+          scripts/config --disable SHADOW_CALL_STACK
+          make ${{ env.KARGS }} olddefconfig
+          echo "=== 编译器 / SCS / 模块前提 ==="
+          grep -E '^CONFIG_(CC_IS_CLANG|CC_IS_GCC|SHADOW_CALL_STACK|MODVERSIONS|MODULES|PREEMPT|SMP)=' .config || true
+          grep -q '^CONFIG_CC_IS_GCC=y' .config || { echo "不是 GCC 编译"; exit 1; }
+          grep -q '^CONFIG_MODVERSIONS=y' .config || { echo "MODVERSIONS 未开"; exit 1; }
+          if grep -q '^CONFIG_SHADOW_CALL_STACK=y' .config; then
+            echo "SCS 仍在，模块会带 x18 影子栈指令"; exit 1
+          fi
+          echo "SCS disabled OK"
+          : > .scmversion
+          make ${{ env.KARGS }} olddefconfig
+          REL=$(make ${{ env.KARGS }} -s kernelrelease)
+          echo "kernelrelease=[$REL]"
+          test "$REL" = "5.15.196" || { echo "版本串不匹配"; exit 1; }
+
+      - name: modules_prepare
+        working-directory: kernel
+        run: make ${{ env.KARGS }} modules_prepare
+
+      - name: 编译内核 Image + 树内模块（生成 Module.symvers）
+        working-directory: kernel
+        run: |
+          make ${{ env.KARGS }} -j$(nproc) Image
+          make ${{ env.KARGS }} -j$(nproc) modules
+          ls -lh arch/arm64/boot/Image vmlinux Module.symvers
+
+      - name: 编译全部解码器模块
+        run: |
+          # Media.mk 里只有 CONFIG_AMLOGIC_MEDIA_VDEC_AVS=m（无 avs/ 目录），
+          # 而 AVS+ 源码在 decoder/avs_multi/，按 CONFIG_AMLOGIC_MEDIA_VDEC_AVS_MULTI=m 才编得出 amvdec_mavs.ko，
+          # 必须手动补上，否则收集步会报 MISS amvdec_mavs.ko
+          CONFIGS=$(grep -oE 'CONFIG_AMLOGIC_MEDIA_[A-Z0-9_]+=m' media/Media.mk | tr '\n' ' ')
+          CONFIGS="$CONFIGS CONFIG_AMLOGIC_MEDIA_VDEC_AVS_MULTI=m"
+          echo "CONFIGS=$CONFIGS"
+          # 官方根 Makefile 的正式编译命令带 EXTRA_INCLUDE := -I$(KERNEL_SRC)/$(M)/drivers/include
+          # （drivers/include/regs/dos_registers*.h 等寄存器头文件），这里按同样方式补上
+          make -C kernel M=$PWD/media/drivers ${{ env.KARGS }} $CONFIGS \
+            "EXTRA_CFLAGS+=-I$PWD/media/drivers/include -Wno-error" \
+            modules -j$(nproc)
+          echo "=== 产出的 ko ==="
+          find media/drivers -name '*.ko' -printf '%f\n' | sort | tr '\n' ' '; echo
+
+      - name: 收集全套 11 个缺失解码模块并验收 SCS 指令为 0
+        run: |
+          mkdir -p dist/raw
+          MODS="amvdec_mavs amvdec_avs2 amvdec_avs2_fb amvdec_avs3 \
+                amvdec_av1 amvdec_av1_fb amvdec_h264mvc amvdec_h265_fb \
+                amvdec_h266 amvdec_vc1 amvdec_vp9_fb"
+          for m in $MODS; do
+            f=$(find media/drivers -name "$m.ko" | head -1)
+            if [ -z "$f" ]; then echo "MISS $m.ko"; echo "现有 ko:"; find media/drivers -name '*.ko' -printf '%f\n' | sort; exit 1; fi
+            cp -v "$f" dist/raw/
+          done
+          python3 - <<'EOF'
+          import glob, os, sys
+          pat = bytes.fromhex('5e8e5ff8')  # ldr x30,[x18,#-8]!  SCS pop
+          bad = False
+          for f in sorted(glob.glob('dist/raw/*.ko')):
+              d = open(f, 'rb').read()
+              n = d.count(pat)
+              print(f'{os.path.basename(f):20s} size={len(d):8d} scs_pop={n}')
+              if n:
+                  bad = True
+          if bad:
+              print('FAIL: 仍有 SCS 指令，说明编译选项没关干净')
+              sys.exit(1)
+          print('SCS check OK')
+          EOF
+
+      - name: CRC 对齐到原版 GTC 内核 (module_layout=0xd0033066)
+        run: |
+          python3 align_crc.py --target gtc_target_crc.json --out dist/aligned \
+            --report dist/crc_report.txt dist/raw/*.ko
+          test "$(ls dist/aligned/*.ko | wc -l)" -eq 11 || { echo "对齐产物不是 11 个"; exit 1; }
+          echo "=== 对齐后 md5 ==="
+          md5sum dist/aligned/*.ko
+          cp kernel/.config dist/kernel.config
+          head -60 dist/crc_report.txt
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtc-decoders-aligned
+          path: |
+            dist/aligned/*.ko
+            dist/raw/*.ko
+            dist/crc_report.txt
+            dist/kernel.config
+          if-no-files-found: error
+          retention-days: 30
