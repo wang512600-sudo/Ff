@@ -56,7 +56,7 @@ jobs:
                    0028-media-dvb_frontend-report-the-lock-of-a-slow-frontend-when-it-comes.patch \
                    0029-rtc-meson-vrtc-clear-an-old-alarm-at-power-off.patch \
                    0032-media-videosync-keep-within-the-queue.patch; do
-            curl -fsSL "$BASE/$p" -o "/tmp/$p"
+            curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$BASE/$p" -o "/tmp/$p"
             echo "==> applying $p"
             patch -p1 --batch --forward -r "/tmp/$p.rej" < "/tmp/$p"
           done
@@ -87,10 +87,10 @@ jobs:
           git clone --depth 1 -b 5.15.196-gtcombo \
             https://github.com/oe-alliance-kernels/gtx-dvb-frontends.git fe
           BASE="https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/$OE/meta-brands/meta-amlogic/recipes-kernel/media/amlx3sd-dvb"
-          curl -fsSL "$BASE/Kbuild.amlx3sd" -o fe/Kbuild
-          curl -fsSL "$BASE/mxl248.c" -o fe/mxl248.c
-          curl -fsSL "$BASE/mxl248.h" -o fe/mxl248.h
-          curl -fsSL "$BASE/0001-aml_dvb_extern_wrappers-add-the-mxl248.patch" -o /tmp/mxl248.patch
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$BASE/Kbuild.amlx3sd" -o fe/Kbuild
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$BASE/mxl248.c" -o fe/mxl248.c
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$BASE/mxl248.h" -o fe/mxl248.h
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$BASE/0001-aml_dvb_extern_wrappers-add-the-mxl248.patch" -o /tmp/mxl248.patch
           echo "==> applying mxl248 patch"
           cd fe && patch -p1 --batch --forward -r /tmp/mxl248.rej < /tmp/mxl248.patch
 
