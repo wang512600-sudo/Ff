@@ -1,4 +1,4 @@
-name: Build dvb_meson.ko (AVL6862 dual R836 T/C + AV2018 S) for GTC openATV 5.15.196
+name: Build dvb_meson.ko (AVL6862 A/B split A=T/C R836 B=S/S2 AV2018) for GTC openATV 5.15.196
 
 # 在 Ff 仓库内复用已验证的 GTC 内核编译约定：
 #   - GCC + 显式关闭 SHADOW_CALL_STACK（否则 ko 带 x18 影子栈指令，insmod 即 panic）
@@ -94,10 +94,10 @@ jobs:
           echo "==> applying mxl248 patch"
           cd fe && patch -p1 --batch --forward -r /tmp/mxl248.rej < /tmp/mxl248.patch
 
-      - name: Add R836 tuner driver, set avl6862 to dual mode (R836 T/C + AV2018 S)
+      - name: Add R836 tuner driver, patch avl6862 for A/B split frontends
         run: |
           cp r836/r836.c r836/r836.h r836/r836_core.c r836/r836_core.h fe/
-          python3 r836/patch_fe.py fe dual
+          python3 r836/patch_fe.py fe ab
           grep -n 'delsys =' fe/avl6862.c | head -3
           grep -n 'r836' fe/Kbuild
           grep -n 'AM_TUNER_R836' fe/aml_dvb_extern_wrappers.c
@@ -130,7 +130,7 @@ jobs:
       - name: Upload module
         uses: actions/upload-artifact@v4
         with:
-          name: dvb_meson-dual-gtc-5.15.196
+          name: dvb_meson-ab-gtc-5.15.196
           path: |
             dist/aligned/dvb_meson.ko
             dist/raw/dvb_meson.ko
