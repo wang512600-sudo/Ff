@@ -1,4 +1,4 @@
-name: Check R836 driver compile (fast)
+name: Check dual tuner driver compile (R836 + AV2018, fast)
 
 # 快速编译检查：只做 modules_prepare + 外部模块编译，不跑 29 分钟的 make modules。
 # 用于在正式 30 分钟全量构建前先抓出 r836.c / r836_core.c / wrappers 的编译错误。
@@ -62,7 +62,7 @@ jobs:
           make ${{ env.KARGS }} -j$(nproc) modules_prepare
           echo "modules_prepare done"
 
-      - name: Clone gtx-dvb-frontends, add R836, patch avl6862 (T/C mode)
+      - name: Clone gtx-dvb-frontends, add R836, patch avl6862 (dual mode)
         run: |
           git clone --depth 1 -b 5.15.196-gtcombo \
             https://github.com/oe-alliance-kernels/gtx-dvb-frontends.git fe
@@ -75,7 +75,7 @@ jobs:
           cd fe && patch -p1 --batch --forward -r /tmp/mxl248.rej < /tmp/mxl248.patch
           cd ..
           cp r836/r836.c r836/r836.h r836/r836_core.c r836/r836_core.h fe/
-          python3 r836/patch_fe.py fe tc
+          python3 r836/patch_fe.py fe dual
           grep -n 'delsys =' fe/avl6862.c | head -3
           grep -n 'r836' fe/Kbuild
 
@@ -92,7 +92,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: r836-compile-log
+          name: dual-compile-log
           path: |
             build.log
             fe/dvb_meson.ko
