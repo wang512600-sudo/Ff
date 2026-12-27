@@ -1,0 +1,100 @@
+name: Check R836 driver compile (fast)
+
+# 快速编译检查：只做 modules_prepare + 外部模块编译，不跑 29 分钟的 make modules。
+# 用于在正式 30 分钟全量构建前先抓出 r836.c / r836_core.c / wrappers 的编译错误。
+# 注意：无 Module.symvers，modpost 的 "undefined!" 都是警告，只看 gcc 是否报错。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      KARGS: "ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION="
+      OE: 0a2deed985d8bdd4240337e56aa7f223989e7a0e
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu bc flex bison libssl-dev libelf-dev \
+            kmod curl patch git python3
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Clone kernel (5.15.196-gtcombo)
+        run: |
+          git clone --depth 1 -b 5.15.196-gtcombo \
+            https://github.com/oe-alliance-kernels/linux-amlogic.git kernel
+
+      - name: Configure kernel (GCC, no SCS) + modules_prepare
+        working-directory: kernel
+        run: |
+          BASE="https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/$OE/meta-brands/meta-amlogic/recipes-kernel/linux/linux-gtx"
+          for p in 0002-media-dvbsky-give-the-bulk-stream-more-room.patch \
+                   0003-media-meson-ir-take-the-interval-from-the-decoder.patch \
+                   0004-media-video_sink-stop-the-keeper-free-recursion.patch \
+                   0024-media-ir-nec-decoder-read-disturbed-frames.patch \
+                   0026-media-dw2102-SU3000-with-an-M88DS3103B-Geniatech-HD-Star-v3.0.patch \
+                   0028-media-dvb_frontend-report-the-lock-of-a-slow-frontend-when-it-comes.patch \
+                   0029-rtc-meson-vrtc-clear-an-old-alarm-at-power-off.patch \
+                   0032-media-videosync-keep-within-the-queue.patch; do
+            curl -fsSL "$BASE/$p" -o "/tmp/$p"
+            echo "==> applying $p"
+            patch -p1 --batch --forward -r "/tmp/$p.rej" < "/tmp/$p"
+          done
+          make ${{ env.KARGS }} gtxcombo_defconfig
+          scripts/config --disable SHADOW_CALL_STACK
+          scripts/config --set-str MODPROBE_PATH /sbin/modprobe
+          scripts/config --keep-case --module MT76x0U
+          : > .scmversion
+          make ${{ env.KARGS }} olddefconfig
+          make ${{ env.KARGS }} -j$(nproc) modules_prepare
+          echo "modules_prepare done"
+
+      - name: Clone gtx-dvb-frontends, add R836, patch avl6862 (T/C mode)
+        run: |
+          git clone --depth 1 -b 5.15.196-gtcombo \
+            https://github.com/oe-alliance-kernels/gtx-dvb-frontends.git fe
+          BASE="https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/$OE/meta-brands/meta-amlogic/recipes-kernel/media/amlx3sd-dvb"
+          curl -fsSL "$BASE/Kbuild.amlx3sd" -o fe/Kbuild
+          curl -fsSL "$BASE/mxl248.c" -o fe/mxl248.c
+          curl -fsSL "$BASE/mxl248.h" -o fe/mxl248.h
+          curl -fsSL "$BASE/0001-aml_dvb_extern_wrappers-add-the-mxl248.patch" -o /tmp/mxl248.patch
+          echo "==> applying mxl248 patch"
+          cd fe && patch -p1 --batch --forward -r /tmp/mxl248.rej < /tmp/mxl248.patch
+          cd ..
+          cp r836/r836.c r836/r836.h r836/r836_core.c r836/r836_core.h fe/
+          python3 r836/patch_fe.py fe tc
+          grep -n 'delsys =' fe/avl6862.c | head -3
+          grep -n 'r836' fe/Kbuild
+
+      - name: Compile dvb_meson.ko (compile check)
+        run: |
+          set -o pipefail
+          make -C kernel ${{ env.KARGS }} M=$PWD/fe modules -j$(nproc) 2>&1 | tee build.log
+          test -s fe/dvb_meson.ko
+          echo "==> compile OK"
+          aarch64-linux-gnu-size fe/dvb_meson.ko || true
+          aarch64-linux-gnu-nm fe/dvb_meson.ko | grep -iE ' (T|t|D|d|B|b) .*r836| (T|t) .*R840' | head -20 || true
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r836-compile-log
+          path: |
+            build.log
+            fe/dvb_meson.ko
+          if-no-files-found: warn
+          retention-days: 7
