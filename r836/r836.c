@@ -261,5 +261,150 @@ struct dvb_frontend *r836_attach(struct dvb_frontend *fe,
 	return fe;
 }
 
+/* ------------------------------------------------------------------
+ * Dual tuner support: R836 (DVB-T/T2/C) + AV2018 (DVB-S/S2) share the
+ * same AVL6862 frontend.  fe->ops.tuner_ops can only hold one tuner,
+ * so this layer keeps both tuner op sets and dispatches by delivery
+ * system: DVB-S/S2 -> tuner1 (AV2018), everything else -> tuner0 (R836).
+ * ------------------------------------------------------------------ */
+struct aml_dual_tuner {
+	struct dvb_tuner_ops ops[2];
+	void *priv[2];
+	struct dvb_frontend *fe;
+};
+
+static int aml_dual_idx(struct dvb_frontend *fe)
+{
+	switch (fe->dtv_property_cache.delivery_system) {
+	case SYS_DVBS:
+	case SYS_DVBS2:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+static int aml_dual_init(struct dvb_frontend *fe)
+{
+	struct aml_dual_tuner *dp = fe->tuner_priv;
+	void *saved = fe->tuner_priv;
+	int i, ret = 0, r;
+
+	for (i = 0; i < 2; i++) {
+		if (!dp->ops[i].init)
+			continue;
+		fe->tuner_priv = dp->priv[i];
+		r = dp->ops[i].init(fe);
+		if (r && !ret)
+			ret = r;
+	}
+	fe->tuner_priv = saved;
+	return ret;
+}
+
+static int aml_dual_sleep(struct dvb_frontend *fe)
+{
+	struct aml_dual_tuner *dp = fe->tuner_priv;
+	void *saved = fe->tuner_priv;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		if (!dp->ops[i].sleep)
+			continue;
+		fe->tuner_priv = dp->priv[i];
+		dp->ops[i].sleep(fe);
+	}
+	fe->tuner_priv = saved;
+	return 0;
+}
+
+static int aml_dual_set_params(struct dvb_frontend *fe)
+{
+	struct aml_dual_tuner *dp = fe->tuner_priv;
+	void *saved = fe->tuner_priv;
+	int idx = aml_dual_idx(fe);
+	int ret;
+
+	if (!dp->ops[idx].set_params) {
+		ret = -ENODEV;
+	} else {
+		fe->tuner_priv = dp->priv[idx];
+		ret = dp->ops[idx].set_params(fe);
+	}
+	fe->tuner_priv = saved;
+	pr_info("r836: dual set_params ds=%d -> tuner%d (%s) ret=%d\n",
+		fe->dtv_property_cache.delivery_system, idx,
+		dp->ops[idx].info.name, ret);
+	return ret;
+}
+
+static int aml_dual_get_rf_strength(struct dvb_frontend *fe, u16 *strength)
+{
+	struct aml_dual_tuner *dp = fe->tuner_priv;
+	void *saved = fe->tuner_priv;
+	int idx = aml_dual_idx(fe);
+	int ret = -ENODEV;
+
+	if (dp->ops[idx].get_rf_strength) {
+		fe->tuner_priv = dp->priv[idx];
+		ret = dp->ops[idx].get_rf_strength(fe, strength);
+	}
+	fe->tuner_priv = saved;
+	return ret;
+}
+
+static void aml_dual_release(struct dvb_frontend *fe)
+{
+	struct aml_dual_tuner *dp = fe->tuner_priv;
+	void *saved = fe->tuner_priv;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		if (!dp->ops[i].release)
+			continue;
+		fe->tuner_priv = dp->priv[i];
+		dp->ops[i].release(fe);
+	}
+	fe->tuner_priv = saved;
+	kfree(dp);
+}
+
+static const struct dvb_tuner_ops aml_dual_tuner_ops = {
+	.info = {
+		.name = "Dual tuner (R836 + AV2018)",
+	},
+	.release = aml_dual_release,
+	.init = aml_dual_init,
+	.sleep = aml_dual_sleep,
+	.set_params = aml_dual_set_params,
+	.get_rf_strength = aml_dual_get_rf_strength,
+};
+
+void aml_dual_tuner_install(struct dvb_frontend *fe,
+			    const struct dvb_tuner_ops *ops0, void *priv0)
+{
+	struct aml_dual_tuner *dp;
+
+	if (!fe || !ops0 || !priv0)
+		return;
+
+	dp = kzalloc(sizeof(*dp), GFP_KERNEL);
+	if (!dp)
+		return;
+
+	dp->fe = fe;
+	dp->ops[0] = *ops0;
+	dp->priv[0] = priv0;
+	dp->ops[1] = fe->ops.tuner_ops;
+	dp->priv[1] = fe->tuner_priv;
+
+	memcpy(&fe->ops.tuner_ops, &aml_dual_tuner_ops,
+	       sizeof(aml_dual_tuner_ops));
+	fe->tuner_priv = dp;
+
+	pr_info("r836: dual tuner installed: tuner0=%s tuner1=%s\n",
+		dp->ops[0].info.name, dp->ops[1].info.name);
+}
+
 MODULE_DESCRIPTION("Rafael R836 silicon tuner driver");
 MODULE_LICENSE("GPL");
