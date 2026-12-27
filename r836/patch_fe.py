@@ -52,6 +52,49 @@ if "AM_TUNER_R836" not in s:
     assert old in s, "wrappers: r912 register not found"
     s = s.replace(old, old + "\ttuner_attach_register_cb(AM_TUNER_R836, aml_r836_attach);\n", 1)
 
+if mode == "dual":
+    # tuner0 = R836 (T/C), tuner1 = AV2018 (S/S2), both on the same AVL6862
+    # frontend -> capture tuner0 ops/priv, attach tuner1, install the
+    # delivery-system dispatching tuner layer from r836.c.
+    old = "\tstruct dvb_frontend *fe;\n\n\taml_dvb_extern_reset(&cfg->reset);\n\tfe = avl6862_attach(&avl68xxcfg, cfg->i2c_adap);"
+    assert old in s, "wrappers: avl6x62 decl not found"
+    new = ("\tstruct dvb_frontend *fe;\n"
+           "\tstruct dvb_tuner_ops tuner0_ops;\n"
+           "\tvoid *tuner0_priv = NULL;\n\n"
+           "\taml_dvb_extern_reset(&cfg->reset);\n"
+           "\tfe = avl6862_attach(&avl68xxcfg, cfg->i2c_adap);")
+    s = s.replace(old, new, 1)
+
+    old = ("\t\tif (tuner->attach(tuner, fe, &cfg->tuner0) == NULL) {\n"
+           "\t\t\tpr_err(\"AVL68xx: failed to attach tuner0 %s\\n\", tuner->name);\n"
+           "\t\t}\n"
+           "\t}\n")
+    assert old in s, "wrappers: tuner0 block not found"
+    new = ("\t\tif (tuner->attach(tuner, fe, &cfg->tuner0) == NULL) {\n"
+           "\t\t\tpr_err(\"AVL68xx: failed to attach tuner0 %s\\n\", tuner->name);\n"
+           "\t\t}\n"
+           "\t\tmemcpy(&tuner0_ops, &fe->ops.tuner_ops, sizeof(tuner0_ops));\n"
+           "\t\ttuner0_priv = fe->tuner_priv;\n"
+           "\t}\n")
+    s = s.replace(old, new, 1)
+
+    old = ("\tif (cfg->tuner1.id != AM_TUNER_NONE) {\n"
+           "\t\tpr_err(\"AVL68xx: failed to attach tuner1, dual tuner not supported\\n\");\n"
+           "\t}\n")
+    assert old in s, "wrappers: tuner1 block not found"
+    new = ("\tif (cfg->tuner1.id != AM_TUNER_NONE) {\n"
+           "\t\tconst struct tuner_module *tuner1 = aml_get_tuner_module(cfg->tuner1.id);\n"
+           "\t\tif (!tuner1 || tuner1->attach(tuner1, fe, &cfg->tuner1) == NULL) {\n"
+           "\t\t\tpr_err(\"AVL68xx: failed to attach tuner1 %s\\n\",\n"
+           "\t\t\t       tuner1 ? tuner1->name : \"none\");\n"
+           "\t\t} else if (tuner0_priv) {\n"
+           "\t\t\taml_dual_tuner_install(fe, &tuner0_ops, tuner0_priv);\n"
+           "\t\t} else {\n"
+           "\t\t\tpr_err(\"AVL68xx: tuner0 not attached, tuner1 left as primary\\n\");\n"
+           "\t\t}\n"
+           "\t}\n")
+    s = s.replace(old, new, 1)
+
 open(p, "w").write(s)
 print("wrappers ok")
 
