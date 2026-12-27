@@ -94,6 +94,23 @@ jobs:
           echo "==> applying mxl248 patch"
           cd fe && patch -p1 --batch --forward -r /tmp/mxl248.rej < /tmp/mxl248.patch
 
+      - name: Patch avl6862 to satellite-only (mask DVB-C / DVB-T2)
+        run: |
+          python3 - <<'EOF'
+          p = 'fe/avl6862.c'
+          s = open(p).read()
+          old = '.delsys = {SYS_DVBT, SYS_DVBT2, SYS_DVBC_ANNEX_A, SYS_DVBC_ANNEX_B, SYS_DVBS, SYS_DVBS2},'
+          new = '.delsys = {SYS_DVBS, SYS_DVBS2},'
+          assert old in s, 'delsys line not found'
+          s = s.replace(old, new, 1)
+          # AVL6862 has no DVB-S2 PLSN/MIS implementation; drop the misleading capability bit
+          old2 = '\t\t\tFE_CAN_MULTISTREAM             |\n'
+          assert old2 in s, 'FE_CAN_MULTISTREAM line not found'
+          s = s.replace(old2, '', 1)
+          open(p, 'w').write(s)
+          EOF
+          grep -n 'delsys =' fe/avl6862.c | head -3
+
       - name: Build dvb_meson.ko
         run: |
           make -C kernel ${{ env.KARGS }} M=$PWD/fe modules -j$(nproc)
