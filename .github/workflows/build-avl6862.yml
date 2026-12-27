@@ -37,9 +37,11 @@ jobs:
             kmod curl patch git python3
           aarch64-linux-gnu-gcc --version | head -1
 
-      - name: Clone kernel (5.15.196)
+      - name: Clone kernel (5.15.196-gtcombo)
         run: |
-          git clone --depth 1 -b 5.15.196 \
+          # 5.15.196-gtcombo 分支的 aml_demod_common.h 才包含 AM_TUNER_M88TC6K，
+          # 与 gtx-dvb-frontends 的 aml_dvb_extern_wrappers.c:344 对齐；defconfig 与 5.15.196 相同。
+          git clone --depth 1 -b 5.15.196-gtcombo \
             https://github.com/oe-alliance-kernels/linux-amlogic.git kernel
 
       - name: Apply OE kernel patches and configure (GCC, no SCS)
@@ -82,7 +84,7 @@ jobs:
 
       - name: Clone gtx-dvb-frontends and switch to Kbuild.amlx3sd
         run: |
-          git clone --depth 1 -b 5.15.196 \
+          git clone --depth 1 -b 5.15.196-gtcombo \
             https://github.com/oe-alliance-kernels/gtx-dvb-frontends.git fe
           BASE="https://raw.githubusercontent.com/oe-alliance/oe-alliance-core/$OE/meta-brands/meta-amlogic/recipes-kernel/media/amlx3sd-dvb"
           curl -fsSL "$BASE/Kbuild.amlx3sd" -o fe/Kbuild
