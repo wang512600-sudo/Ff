@@ -1,4 +1,4 @@
-name: Build dvb_meson.ko (AVL6862 dual: R836 T/C + AV2018 S) for GTC openATV 5.15.196
+name: Build dvb_meson.ko (AVL6862 dual R836 T/C + AV2018 S) for GTC openATV 5.15.196
 
 # 在 Ff 仓库内复用已验证的 GTC 内核编译约定：
 #   - GCC + 显式关闭 SHADOW_CALL_STACK（否则 ko 带 x18 影子栈指令，insmod 即 panic）
